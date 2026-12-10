@@ -65,6 +65,7 @@ typedef struct
   char *id;
   char *description;
   char *accelerator;   /* GTK accelerator, "" when the shortcut has no keys */
+  char *preferred;     /* the keys the application asked for, NULL if unknown */
   gboolean taken;      /* Cinnamon couldn't grab the keys (in use or not valid) */
   gboolean refused_here; /* taken, found by the open dialog's own grab */
 } Shortcut;
@@ -150,6 +151,7 @@ shortcut_free (Shortcut *shortcut)
   g_free (shortcut->id);
   g_free (shortcut->description);
   g_free (shortcut->accelerator);
+  g_free (shortcut->preferred);
   g_free (shortcut);
 }
 
@@ -165,6 +167,7 @@ shortcuts_copy (GPtrArray *shortcuts)
                                               shortcut->description,
                                               shortcut->accelerator);
 
+      shortcut_copy->preferred = g_strdup (shortcut->preferred);
       shortcut_copy->taken = shortcut->taken;
       g_ptr_array_add (copy, shortcut_copy);
     }
@@ -321,6 +324,13 @@ app_group (const char *app_id)
   return (app_id && *app_id) ? app_id : NO_APP_ID_GROUP;
 }
 
+/* The keys each shortcut asked for when the user chose its keys */
+static char *
+app_preferred_group (const char *app_id)
+{
+  return g_strconcat (app_group (app_id), " (asked for)", NULL);
+}
+
 /* A shortcut ID as a key of the file. IDs are the application's and can
  * hold anything; what a key can't hold ("=", "[", "]", line breaks, spaces
  * at either end, "#" at the start) is written as %XX, and so is "%". Other
@@ -400,6 +410,7 @@ save_shortcuts (const char *app_id,
   g_autoptr(GKeyFile) key_file = load_shortcuts_file (&unreadable);
   g_autofree char *path = shortcuts_file_path ();
   g_autofree char *dir = g_path_get_dirname (path);
+  g_autofree char *preferred_group = app_preferred_group (app_id);
   g_autoptr(GError) error = NULL;
 
   for (guint i = 0; i < shortcuts->len; i++)
@@ -411,10 +422,16 @@ save_shortcuts (const char *app_id,
 
       /* The row of an older build is replaced by the escaped one */
       if (legacy_key)
-        g_key_file_remove_key (key_file, app_group (app_id), legacy_key, NULL);
+        {
+          g_key_file_remove_key (key_file, app_group (app_id), legacy_key, NULL);
+          g_key_file_remove_key (key_file, preferred_group, legacy_key, NULL);
+        }
 
       g_key_file_set_string (key_file, app_group (app_id),
                              key, shortcut->accelerator);
+      if (shortcut->preferred)
+        g_key_file_set_string (key_file, preferred_group,
+                               key, shortcut->preferred);
     }
 
   g_mkdir_with_parents (dir, 0700);
@@ -1569,6 +1586,7 @@ handle_bind_shortcuts (XdpImplGlobalShortcuts *object,
   g_autoptr(GKeyFile) key_file = NULL;
   g_autoptr(GPtrArray) shortcuts = NULL;
   g_autoptr(Request) request = NULL;
+  g_autofree char *preferred_group = NULL;
   gboolean all_remembered = TRUE;
   GVariantIter iter;
   const char *id;
@@ -1587,6 +1605,7 @@ handle_bind_shortcuts (XdpImplGlobalShortcuts *object,
     }
 
   key_file = load_shortcuts_file (NULL);
+  preferred_group = app_preferred_group (session->app_id);
   shortcuts = g_ptr_array_new_with_free_func ((GDestroyNotify) shortcut_free);
 
   g_variant_iter_init (&iter, arg_shortcuts);
@@ -1595,7 +1614,10 @@ handle_bind_shortcuts (XdpImplGlobalShortcuts *object,
       const char *description = NULL;
       const char *trigger = NULL;
       g_autofree char *accelerator = NULL;
+      g_autofree char *preferred = NULL;
+      g_autofree char *asked_before = NULL;
       g_autofree char *key = shortcut_file_key (id);
+      Shortcut *shortcut;
 
       /* Rows written before IDs were escaped have the ID as it is */
       if (legacy_file_key (id, key) &&
@@ -1608,16 +1630,30 @@ handle_bind_shortcuts (XdpImplGlobalShortcuts *object,
 
       g_variant_lookup (props, "description", "&s", &description);
       g_variant_lookup (props, "preferred_trigger", "&s", &trigger);
+      preferred = accelerator_from_trigger (trigger);
 
       if (g_key_file_has_key (key_file, app_group (session->app_id), key, NULL))
         accelerator = g_key_file_get_string (key_file, app_group (session->app_id), key, NULL);
-      else
+
+      /* What the application asked for when the user chose the keys; for
+       * keys chosen before that was kept, the keys themselves */
+      asked_before = g_key_file_get_string (key_file, preferred_group, key, NULL);
+      if (!asked_before && accelerator)
+        asked_before = g_strdup (accelerator);
+
+      /* Keys not chosen yet, or the application now asks for others (its
+       * user changed them in its own settings): ask, offering those */
+      if (!accelerator ||
+          (preferred && *preferred && g_strcmp0 (preferred, asked_before) != 0))
         {
           all_remembered = FALSE;
-          accelerator = accelerator_from_trigger (trigger);
+          g_free (accelerator);
+          accelerator = g_strdup (preferred);
         }
 
-      g_ptr_array_add (shortcuts, shortcut_new (id, description, accelerator));
+      shortcut = shortcut_new (id, description, accelerator);
+      shortcut->preferred = g_strdup (preferred ? preferred : "");
+      g_ptr_array_add (shortcuts, shortcut);
       g_variant_unref (props);
     }
 
