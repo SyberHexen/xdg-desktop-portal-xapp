@@ -54,5 +54,13 @@
       <arg type="s" name="shortcut_id" />
       <arg type="u" name="timestamp" />
     </signal>
+    <!-- The key of a shortcut ShortcutActivated reported was let go -->
+    <signal name="ShortcutDeactivated">
+      <arg type="s" name="owner" />
+      <arg type="s" name="shortcut_id" />
+      <arg type="u" name="timestamp" />
+    </signal>
+    <!-- Whether ShortcutDeactivated is sent (missing in older Cinnamon) -->
+    <property name="ReportsRelease" type="b" access="read" />
   </interface>
 </node>

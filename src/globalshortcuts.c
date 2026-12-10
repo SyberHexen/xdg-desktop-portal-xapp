@@ -26,10 +26,11 @@
  * as ShortcutActivated, which becomes the Activated signal.
  *
  * Keys are kept as GTK accelerators ("<Control><Shift>h"), which Muffin's
- * keybindings parse as well. Muffin's keybindings only see the press, so a
- * shortcut is reported as released (Deactivated) right after it was pressed:
- * an application that waits for the release (push to talk) must not be left
- * thinking the keys are still held.
+ * keybindings parse as well. Releasing the keys is reported by Cinnamon
+ * (ShortcutDeactivated, which becomes Deactivated) where it says so
+ * (ReportsRelease); an older Cinnamon only reports the press, and then the
+ * release is reported right after it, so an application that waits for the
+ * release (push to talk) isn't left thinking the keys are held forever.
  *
  * Keys Cinnamon couldn't grab (another shortcut has them) don't count as
  * bound: the dialog asks for other keys, and the application gets no
@@ -84,6 +85,12 @@ typedef struct _GlobalShortcutsSession
 
   /* Whether Cinnamon is known to hold the keys of @shortcuts */
   gboolean keys_grabbed;
+
+  /* Shortcuts reported pressed and not released yet: ID -> timestamp */
+  GHashTable *held;
+
+  /* The keys last given to Cinnamon: ID -> accelerator */
+  GHashTable *grabbed_keys;
 
   /* The newest BindShortcuts whose keys are being tried, or NULL */
   GrabData *pending_bind;
@@ -616,6 +623,8 @@ static void grab_session_keys (GlobalShortcutsSession *session,
 static void grab_session (GlobalShortcutsSession *session,
                           GDBusMethodInvocation *invocation,
                           gboolean changed);
+static void release_held (GlobalShortcutsSession *session,
+                          GHashTable             *keep);
 
 static gboolean
 on_grab_retry (gpointer user_data)
@@ -810,6 +819,8 @@ on_grab_done (GObject *source,
 static void
 grab_shortcuts (GrabData *data)
 {
+  GlobalShortcutsSession *session = data->session;
+  GHashTable *keys = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, g_free);
   GVariantBuilder builder;
 
   g_variant_builder_init (&builder, G_VARIANT_TYPE ("a(ss)"));
@@ -820,7 +831,17 @@ grab_shortcuts (GrabData *data)
       if (!*shortcut->accelerator || (data->skip_refused && shortcut->refused_here))
         continue;
       g_variant_builder_add (&builder, "(ss)", shortcut->id, shortcut->accelerator);
+      /* trimmed, as Cinnamon compares them when it keeps a grab */
+      g_hash_table_replace (keys, g_strdup (shortcut->id),
+                            g_strstrip (g_strdup (shortcut->accelerator)));
     }
+
+  /* A held shortcut whose keys are dropped or changed won't be reported
+   * released; one grabbed with the same keys again stays held (Cinnamon
+   * keeps that grab, and reports its release) */
+  release_held (session, keys);
+  g_clear_pointer (&session->grabbed_keys, g_hash_table_unref);
+  session->grabbed_keys = keys;
 
   org_cinnamon_portal_handlers_call_grab_shortcuts (portal_handlers,
                                                     ((Session *) data->session)->id,
@@ -912,15 +933,68 @@ ungrab_session (GlobalShortcutsSession *session)
 }
 
 static void
+emit_deactivated (GlobalShortcutsSession *session,
+                  const char             *shortcut_id,
+                  guint64                 timestamp)
+{
+  GVariantBuilder options;
+
+  g_variant_builder_init (&options, G_VARIANT_TYPE_VARDICT);
+  xdp_impl_global_shortcuts_emit_deactivated (impl, ((Session *) session)->id,
+                                              shortcut_id, timestamp,
+                                              g_variant_builder_end (&options));
+}
+
+/* Now, on the clock of Cinnamon's timestamps: they are event times in
+ * milliseconds (X server time on X11, libinput's on Wayland), both
+ * CLOCK_MONOTONIC cut to 32 bits; never before the press */
+static guint32
+release_time (guint32 pressed)
+{
+  guint32 now = (guint32) (g_get_monotonic_time () / 1000);
+
+  /* (gint32) of the difference: right across the 32-bit wrap too */
+  return (gint32) (now - pressed) >= 0 ? now : pressed;
+}
+
+/* Shortcuts still reported pressed whose release won't be reported (their
+ * keys are let go or changed, or Cinnamon went away) are reported released
+ * now. @keep: the keys grabbed from now on (ID -> accelerator); a held
+ * shortcut grabbed with the same keys stays held. NULL releases all. */
+static void
+release_held (GlobalShortcutsSession *session,
+              GHashTable             *keep)
+{
+  GHashTableIter iter;
+  gpointer id, timestamp;
+
+  g_hash_table_iter_init (&iter, session->held);
+  while (g_hash_table_iter_next (&iter, &id, &timestamp))
+    {
+      if (keep && session->grabbed_keys &&
+          g_strcmp0 (g_hash_table_lookup (keep, id),
+                     g_hash_table_lookup (session->grabbed_keys, id)) == 0 &&
+          g_hash_table_contains (keep, id))
+        continue;
+
+      if (!((Session *) session)->closed)
+        emit_deactivated (session, id,
+                          release_time (GPOINTER_TO_UINT (timestamp)));
+      g_hash_table_iter_remove (&iter);
+    }
+}
+
+static void
 on_shortcut_activated (OrgCinnamonPortalHandlers *proxy,
                        const char *owner,
                        const char *shortcut_id,
                        guint timestamp,
                        gpointer user_data)
 {
+  GlobalShortcutsSession *session = g_hash_table_lookup (sessions, owner);
   GVariantBuilder options;
 
-  if (!g_hash_table_contains (sessions, owner))
+  if (!session)
     return;
 
   g_variant_builder_init (&options, G_VARIANT_TYPE_VARDICT);
@@ -928,11 +1002,29 @@ on_shortcut_activated (OrgCinnamonPortalHandlers *proxy,
                                             (guint64) timestamp,
                                             g_variant_builder_end (&options));
 
-  /* The release isn't seen (see the top of the file): report it now */
-  g_variant_builder_init (&options, G_VARIANT_TYPE_VARDICT);
-  xdp_impl_global_shortcuts_emit_deactivated (impl, owner, shortcut_id,
-                                              (guint64) timestamp,
-                                              g_variant_builder_end (&options));
+  /* This Cinnamon reports the release (ShortcutDeactivated); an older one
+   * (no ReportsRelease) doesn't, so it is reported right away */
+  if (org_cinnamon_portal_handlers_get_reports_release (proxy))
+    g_hash_table_insert (session->held, g_strdup (shortcut_id),
+                         GUINT_TO_POINTER (timestamp));
+  else
+    emit_deactivated (session, shortcut_id, timestamp);
+}
+
+static void
+on_shortcut_deactivated (OrgCinnamonPortalHandlers *proxy,
+                         const char *owner,
+                         const char *shortcut_id,
+                         guint timestamp,
+                         gpointer user_data)
+{
+  GlobalShortcutsSession *session = g_hash_table_lookup (sessions, owner);
+
+  /* Only for a press that was reported (and not released already) */
+  if (!session || !g_hash_table_remove (session->held, shortcut_id))
+    return;
+
+  emit_deactivated (session, shortcut_id, timestamp);
 }
 
 static void
@@ -957,6 +1049,11 @@ on_portal_handlers_acquired (GObject *source,
   portal_handlers = proxy;
   g_signal_connect (portal_handlers, "shortcut-activated",
                     G_CALLBACK (on_shortcut_activated), NULL);
+  g_signal_connect (portal_handlers, "shortcut-deactivated",
+                    G_CALLBACK (on_shortcut_deactivated), NULL);
+  g_debug ("Cinnamon %s shortcut releases",
+           org_cinnamon_portal_handlers_get_reports_release (portal_handlers) ?
+           "reports" : "doesn't report");
 
   /* Cinnamon (re)started: grab the keys of the open sessions again */
   g_hash_table_iter_init (&iter, sessions);
@@ -991,6 +1088,22 @@ on_cinnamon_vanished (GDBusConnection *connection,
       g_clear_object (&portal_handlers_cancellable);
     }
   g_clear_object (&portal_handlers);
+
+  /* Keys held now won't be reported released */
+  {
+    GHashTableIter iter;
+    gpointer value;
+
+    g_hash_table_iter_init (&iter, sessions);
+    while (g_hash_table_iter_next (&iter, NULL, &value))
+      {
+        GlobalShortcutsSession *session = value;
+
+        release_held (session, NULL);
+        /* Cinnamon holds none of them any more */
+        g_clear_pointer (&session->grabbed_keys, g_hash_table_unref);
+      }
+  }
 }
 
 /* ---- The dialog ---- */
@@ -1788,6 +1901,8 @@ global_shortcuts_session_close (Session *session)
     dialog_respond (shortcuts_session->dialog, FALSE);
 
   g_clear_handle_id (&shortcuts_session->grab_retry_id, g_source_remove);
+  /* Closed: nobody to tell about keys still held */
+  release_held (shortcuts_session, NULL);
   ungrab_session (shortcuts_session);
   g_hash_table_remove (sessions, session->id);
 }
@@ -1799,6 +1914,8 @@ global_shortcuts_session_finalize (GObject *object)
 
   g_free (session->app_id);
   g_clear_pointer (&session->shortcuts, g_ptr_array_unref);
+  g_clear_pointer (&session->held, g_hash_table_unref);
+  g_clear_pointer (&session->grabbed_keys, g_hash_table_unref);
 
   G_OBJECT_CLASS (global_shortcuts_session_parent_class)->finalize (object);
 }
@@ -1807,6 +1924,7 @@ static void
 global_shortcuts_session_init (GlobalShortcutsSession *session)
 {
   session->shortcuts = g_ptr_array_new_with_free_func ((GDestroyNotify) shortcut_free);
+  session->held = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 }
 
 static void
